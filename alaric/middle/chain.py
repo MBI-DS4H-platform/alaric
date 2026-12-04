@@ -1025,7 +1025,10 @@ def main(argv: list[str] | None = None) -> int:
         ),
     )
     parser.add_argument("--target", nargs="+", metavar="POOL", help="Use only these representatives.")
-    parser.add_argument("--exclude", nargs="+", metavar="POOL", help="Drop these representatives.")
+    parser.add_argument(
+        "--exclude", nargs="+", action="extend", metavar="POOL",
+        help="Drop these representatives. May be repeated.",
+    )
     parser.add_argument("--project-root", help="Override the project root for result dirs.")
     args = parser.parse_args(argv)
 

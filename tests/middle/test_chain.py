@@ -376,6 +376,14 @@ def test_exclude_endpoint(tmp_path):
     assert res.total_chains == 3
 
 
+def test_cli_combines_repeated_excludes(tmp_path, capsys):
+    _basic_project(tmp_path)
+    args = [str(tmp_path / "graph.json"), "--count"]
+
+    assert chain_main([*args, "--exclude", "r3", "--exclude", "r2"]) == 0
+    assert "total chains: 3" in capsys.readouterr().out
+
+
 def test_exclude_middle_breaks_chain(tmp_path):
     _basic_project(tmp_path)
     g = _graph(tmp_path)
