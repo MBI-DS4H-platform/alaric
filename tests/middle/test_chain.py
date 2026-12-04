@@ -37,6 +37,7 @@ from alaric.middle.chain import (  # noqa: E402
     resolve_selection,
     write_chain_outputs,
 )
+from alaric.middle.chain_focus import focus_chains  # noqa: E402
 
 
 # -- fixture helpers ------------------------------------------------------
@@ -382,6 +383,71 @@ def test_cli_combines_repeated_excludes(tmp_path, capsys):
 
     assert chain_main([*args, "--exclude", "r3", "--exclude", "r2"]) == 0
     assert "total chains: 3" in capsys.readouterr().out
+
+
+def _branching_project(root: Path) -> Path:
+    pools = {f"r{fragment}": fragment for fragment in range(1, 5)}
+    for (pool, fragment), size in zip(pools.items(), (3, 4, 3, 4)):
+        _write_pose_dir(root / pool, [(0, 0, (i, fragment, 0)) for i in range(size)])
+    _prov(root / "r2", [1, 0, 0, 2])
+    _map(root / "r3", "map-1.npy", [(0, 0), (1, 1), (1, 2), (2, 0), (2, 2)])
+    _prov(root / "r4", [0, 2, 1, 0])
+    return _write_json(
+        root,
+        {fragment: pool for pool, fragment in pools.items()},
+        pools,
+        [
+            {"source_fragment": i, "source_rep": f"r{i}",
+             "target_fragment": i + 1, "target_rep": f"r{i + 1}",
+             "join_pool": f"r{i}", "target_to_join": [step], "source_to_join": []}
+            for i, step in enumerate([
+                _dense_step("r2", "r1"),
+                _map_step("r3", "map-1.npy", "r2"),
+                _dense_step("r4", "r3"),
+            ], start=1)
+        ],
+    )
+
+
+@pytest.mark.parametrize("drop_args, kept, count", [
+    (["--drop", "r2", "--drop", "r3"], ["r1", "r4"], 6),
+    (["--drop", "r1", "r2"], ["r3", "r4"], 4),
+    (["--drop", "r3", "r4"], ["r1", "r2"], 3),
+    (["--drop", "r1", "r2", "r4"], ["r3"], 3),
+])
+def test_cli_drop_matches_focusing_complete_chains(tmp_path, capsys, drop_args, kept, count):
+    graph_path = _branching_project(tmp_path)
+    full_dir = tmp_path / "full"
+    focused_dir = tmp_path / "focused"
+    drop_dir = tmp_path / "dropped"
+    assert chain_main([str(graph_path), "-o", str(full_dir)]) == 0
+    assert "total chains: 7\n" in capsys.readouterr().out
+    focused = focus_chains(full_dir, kept, focused_dir, write_provenance=False)
+
+    assert chain_main([str(graph_path), "--count", *drop_args]) == 0
+    assert f"total chains: {count}\n" in capsys.readouterr().out
+    assert chain_main([
+        str(graph_path), "-o", str(drop_dir), *drop_args, "--max-chains", f"0.{count:06d}",
+    ]) == 0
+    assert (drop_dir / CHAINS_FILE).read_bytes() == (focused_dir / CHAINS_FILE).read_bytes()
+    assert json.loads((drop_dir / CHAINS_METADATA_FILE).read_text()) == focused
+    for pool in ("r1", "r2", "r3", "r4"):
+        assert (drop_dir / pool / "poses-1.arc").read_bytes() == (
+            full_dir / pool / "poses-1.arc"
+        ).read_bytes()
+
+
+@pytest.mark.parametrize("args, error", [
+    (["--drop", "missing"], "missing not in selected representatives"),
+    (["--exclude", "r3", "--drop", "r3"], "r3 not in selected representatives"),
+    (["--drop", "r1", "r2", "r3"], "must leave at least one representative"),
+])
+def test_cli_drop_requires_a_subset_of_selected_pools(tmp_path, capsys, args, error):
+    _basic_project(tmp_path)
+    with pytest.raises(SystemExit) as exc:
+        chain_main([str(tmp_path / "graph.json"), "--count", *args])
+    assert exc.value.code == 2
+    assert error in capsys.readouterr().err
 
 
 def test_exclude_middle_breaks_chain(tmp_path):

@@ -31,6 +31,8 @@ Build mode (``-o``) writes, into the output dir:
 must be a representative (otherwise the error lists the representatives).
 (Choosing *which* pool represents a fragment is not done here -- that is
 ``alaric-pool-graph --select``, and it is already baked into the graph JSON.)
+``--drop`` uses selected pools to constrain the chains and build their pose
+directories, then omits their columns and deduplicates the resulting rows.
 """
 
 from __future__ import annotations
@@ -41,6 +43,7 @@ import math
 import shutil
 import sys
 import tempfile
+from collections.abc import Collection
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -654,15 +657,72 @@ def _count_paths(layers: Layers, *, max_count: int | None = None) -> int:
     return min(total, max_count + 1) if max_count is not None else total
 
 
-def count_chains(graph: ChainGraph, selected: list[str]) -> CountResult:
+def _validate_drop(selected: list[str], drop: Collection[str]) -> None:
+    unknown = sorted(set(drop).difference(selected))
+    if unknown:
+        raise ChainError(f"--drop: {', '.join(unknown)} not in selected representatives")
+    if drop and set(selected).issubset(drop):
+        raise ChainError("--drop must leave at least one representative in the chain table")
+
+
+def _compose_projected_edges(edge: Edges, remainder: list[Edges]) -> Edges:
+    """Find reachable endpoints in the order of their first complete subpath."""
+    for next_edge in remainder:
+        counts, high = _gather_ranges(
+            next_edge.high,
+            np.searchsorted(next_edge.low, edge.high, side="left"),
+            np.searchsorted(next_edge.low, edge.high, side="right"),
+        )
+        low = np.repeat(edge.low, counts)
+        # A repeated endpoint pair has the same continuations as its first
+        # occurrence. Discard it before expanding another layer.
+        _, first = np.unique(np.column_stack((low, high)), axis=0, return_index=True)
+        first.sort()
+        edge = Edges(low[first], high[first])
+    return edge
+
+
+def _project_layers(layers: Layers, columns: list[int]) -> Layers:
+    # Full-chain pruning has already run, so every retained pose has a valid
+    # prefix and suffix. Only gaps between retained columns need new edges.
+    if len(columns) == len(layers.order):
+        return layers
+
+    edges = []
+    for start, stop in zip(columns, columns[1:]):
+        edge = _compose_projected_edges(layers.edges[start], layers.edges[start + 1:stop])
+        if stop > start + 1 and layers.scratch is not None:
+            edge = Edges(
+                layers.scratch.store(f"projected-{start}-low", edge.low),
+                layers.scratch.store(f"projected-{start}-high", edge.high),
+            )
+        edges.append(edge)
+
+    return Layers(
+        [layers.order[i] for i in columns],
+        [layers.fragments[i] for i in columns],
+        [layers.nposes[i] for i in columns],
+        edges,
+        [layers.kept_mask[i] for i in columns],
+        [layers.source_pose_ids[i] for i in columns],
+        layers.scratch,
+    )
+
+
+def count_chains(
+    graph: ChainGraph, selected: list[str], *, drop: Collection[str] = ()
+) -> CountResult:
+    _validate_drop(selected, drop)
     layers = _connectivity(graph, selected)
     try:
+        columns = [i for i, pool in enumerate(layers.order) if pool not in drop]
+        projected = _project_layers(layers, columns)
         return CountResult(
-            order=layers.order,
-            fragments=layers.fragments,
-            kept=[int(m.sum()) for m in layers.kept_mask],
-            unique=[int(m.sum()) for m in layers.kept_mask],
-            total_chains=_count_paths(layers),
+            order=projected.order,
+            fragments=projected.fragments,
+            kept=[int(m.sum()) for m in projected.kept_mask],
+            unique=[int(m.sum()) for m in projected.kept_mask],
+            total_chains=_count_paths(projected),
         )
     finally:
         layers.close()
@@ -770,7 +830,7 @@ def build_chains(
     return layers, table
 
 
-def _visit_paths(layers: Layers, visit) -> int:
+def _visit_paths(layers: Layers, visit, *, first_nodes: np.ndarray | None = None) -> int:
     """Visit complete paths without constructing a chain table.
 
     After layer deduplication, each edge array is sorted by its lower endpoint.
@@ -794,13 +854,16 @@ def _visit_paths(layers: Layers, visit) -> int:
         for child in edge.high[start:stop]:
             walk(layer + 1, int(child))
 
-    for first in np.flatnonzero(layers.kept_mask[0]):
+    if first_nodes is None:
+        first_nodes = np.flatnonzero(layers.kept_mask[0])
+    for first in first_nodes:
         walk(0, int(first))
     return count
 
 
 def _write_chain_table_streaming(
-    layers: Layers, rep_to_pool: list[np.ndarray], path: Path
+    layers: Layers, rep_to_pool: list[np.ndarray], path: Path,
+    *, first_nodes: np.ndarray | None = None,
 ) -> int:
     """Write ``chains.txt`` using O(number of fragments) path memory."""
     with path.open("w") as handle:
@@ -815,7 +878,7 @@ def _write_chain_table_streaming(
                 + "\n"
             )
 
-        return _visit_paths(layers, write)
+        return _visit_paths(layers, write, first_nodes=first_nodes)
 
 
 def build_and_write_chains(
@@ -825,39 +888,60 @@ def build_and_write_chains(
     *,
     graph_json: Path | None = None,
     max_chain_rows: int = DEFAULT_MAX_CHAIN_ROWS,
+    drop: Collection[str] = (),
 ) -> tuple[Layers, dict]:
     """Build chain output without materializing its potentially huge row table.
 
-    ``max_chain_rows`` may be increased up to :data:`MAX_CHAIN_ROWS`.
+    ``drop`` omits columns from the returned layers and written chain table.
+    All selected pose directories are written. ``max_chain_rows`` applies to
+    the final table and may be increased up to :data:`MAX_CHAIN_ROWS`.
     """
     max_chain_rows = int(max_chain_rows)
     if not 1 <= max_chain_rows <= MAX_CHAIN_ROWS:
         raise ChainError(
             f"max_chain_rows must be in 1..{MAX_CHAIN_ROWS:,}, got {max_chain_rows:,}"
         )
-    layers = _connectivity(graph, selected)
+    _validate_drop(selected, drop)
     output_dir = Path(output_dir)
-    nchains = _count_paths(layers, max_count=max_chain_rows)
-    if nchains > max_chain_rows:
+    layers = _connectivity(graph, selected)
+    try:
+        columns = [i for i, pool in enumerate(layers.order) if pool not in drop]
+        projected = _project_layers(layers, columns)
+        nchains = _count_paths(projected, max_count=max_chain_rows)
+        if nchains > max_chain_rows:
+            raise ChainError(
+                f"chain table has more than {max_chain_rows:,} rows; refusing to write "
+                f"{CHAINS_FILE}"
+            )
+
+        first_nodes = None
+        if columns[0] > 0:
+            # With a dropped prefix, the first visible poses follow the order
+            # in which the full table would first reach them.
+            starts = np.flatnonzero(layers.kept_mask[0])
+            prefix = Edges(np.zeros_like(starts), starts)
+            first_nodes = _compose_projected_edges(prefix, layers.edges[:columns[0]]).high
+
+        rep_to_pool = _materialize_pose_dirs(graph, layers, output_dir)
+        written = _write_chain_table_streaming(
+            projected, [rep_to_pool[i] for i in columns], output_dir / CHAINS_FILE,
+            first_nodes=first_nodes,
+        )
+        if written != nchains:
+            raise ChainError(
+                f"chain count changed while writing {CHAINS_FILE}: expected {nchains}, "
+                f"wrote {written}"
+            )
+        metadata = chain_metadata(
+            graph, projected, None, output_dir, graph_json=graph_json, nchains=nchains
+        )
+        (output_dir / CHAINS_METADATA_FILE).write_text(
+            json.dumps(metadata, indent=2) + "\n"
+        )
+    except BaseException:
         layers.close()
-        raise ChainError(
-            f"chain table has more than {max_chain_rows:,} rows; refusing to write "
-            f"{CHAINS_FILE}"
-        )
-    rep_to_pool = _materialize_pose_dirs(graph, layers, output_dir)
-    written = _write_chain_table_streaming(layers, rep_to_pool, output_dir / CHAINS_FILE)
-    if written != nchains:
-        raise ChainError(
-            f"chain count changed while writing {CHAINS_FILE}: expected {nchains}, "
-            f"wrote {written}"
-        )
-    metadata = chain_metadata(
-        graph, layers, None, output_dir, graph_json=graph_json, nchains=nchains
-    )
-    (output_dir / CHAINS_METADATA_FILE).write_text(
-        json.dumps(metadata, indent=2) + "\n"
-    )
-    return layers, metadata
+        raise
+    return projected, metadata
 
 
 # -- build-mode output files ----------------------------------------------
@@ -1027,7 +1111,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--target", nargs="+", metavar="POOL", help="Use only these representatives.")
     parser.add_argument(
         "--exclude", nargs="+", action="extend", metavar="POOL",
-        help="Drop these representatives. May be repeated.",
+        help="Exclude these representatives from the build. May be repeated.",
+    )
+    parser.add_argument(
+        "--drop", nargs="+", action="extend", metavar="POOL",
+        help="Omit these selected pools from the final chain columns. "
+        "Their pose directories are still written. May be repeated.",
     )
     parser.add_argument("--project-root", help="Override the project root for result dirs.")
     args = parser.parse_args(argv)
@@ -1055,8 +1144,9 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         selected = resolve_selection(graph, args.target, args.exclude)
+        drop = set(args.drop or ())
         if args.count:
-            print(_format_count(count_chains(graph, selected)))
+            print(_format_count(count_chains(graph, selected, drop=drop)))
         else:
             output_dir = Path(args.output_dir)
             layers, metadata = build_and_write_chains(
@@ -1065,6 +1155,7 @@ def main(argv: list[str] | None = None) -> int:
                 output_dir,
                 graph_json=graph_json,
                 max_chain_rows=args.max_chains,
+                drop=drop,
             )
             try:
                 print(_format_build(metadata, output_dir))
