@@ -34,21 +34,35 @@ route per link, and such a representative has one link per source fragment.
 The output is a derived convenience array, deliberately excluded from result
 sidecar checksums. ``prop-frag<X>-map`` uses ``(grow_source, representative_pose)``
 columns, preserving a merge's one-to-many provenance rather than discarding it.
+Large routes use temporary scratch space (typically ``$TMPDIR``) for compressed
+provenance vectors and merge sort runs.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import mmap
 import os
 import shlex
 import subprocess
+import tempfile
+from collections.abc import Iterator
+from contextlib import ExitStack
 from pathlib import Path
 
 import numpy as np
 
-from ..npy_io import find_npy, load_npy, save_npy
+from ..npy_io import (
+    NpyWriter,
+    find_npy,
+    is_compressed,
+    iter_npy_chunks,
+    open_npy_mmap,
+    read_npy_header,
+)
 from ..poses import PoseReader
+from ._provenance_sort import PAIR_CHUNK_ROWS, sorted_unique_pairs
 from .errors import MiddleError
 from .deploy import remote_project_dir
 
@@ -73,14 +87,35 @@ class PropagationError(MiddleError):
     """Invalid provenance propagation request or on-disk lineage."""
 
 
-def _integer_vector(path: Path, *, label: str) -> np.ndarray:
+def _integer_vector(stack: ExitStack, path: Path, *, label: str) -> np.ndarray:
     found = find_npy(path)
     if found is None:
         raise PropagationError(f"missing {label}: {path} (or its .zst form)")
-    value = np.asarray(load_npy(found, mmap=True))
-    if value.ndim != 1 or value.dtype.kind not in "iu":
+    shape, dtype = read_npy_header(found)
+    if len(shape) != 1 or dtype.kind not in "iu":
         raise PropagationError(f"{found}: {label} must be a one-dimensional integer array")
-    return value.astype(np.int64, copy=False)
+    values = stack.enter_context(open_npy_mmap(found))
+    if is_compressed(found) and Path(values.filename).stat().st_size > values.offset + values.nbytes:
+        raise ValueError(f"trailing data after compressed .npy array: {found}")
+    # Unsigned types narrower than int64 always fit the nonnegative index range.
+    if dtype.kind == "i" or dtype.itemsize == 8:
+        for start in range(0, len(values), PAIR_CHUNK_ROWS):
+            batch = values[start : start + PAIR_CHUNK_ROWS].astype(np.int64, copy=False)
+            if np.any(batch < 0):
+                raise PropagationError(f"{path.parent}: {label} contains negative indices")
+            _discard_mapped_pages(values)
+    return values
+
+
+def _discard_mapped_pages(array: np.ndarray) -> None:
+    # Keep one-pass mmap reads from accumulating resident pages. The backing
+    # file remains in the OS cache and can be reclaimed under memory pressure.
+    if (
+        isinstance(array, np.memmap)
+        and array.nbytes > 64 * 1024**2
+        and hasattr(mmap, "MADV_DONTNEED")
+    ):
+        array._mmap.madvise(mmap.MADV_DONTNEED)
 
 
 def _map_name(pool_dir: Path, next_dir: Path) -> str:
@@ -111,39 +146,69 @@ def _map_name(pool_dir: Path, next_dir: Path) -> str:
     )
 
 
-def _map_relation(
-    pool_dir: Path, next_dir: Path, representative_ids: np.ndarray, ids: np.ndarray
-) -> tuple[np.ndarray, np.ndarray]:
-    """Apply a map's this->parent relation, expanding representative rows."""
+def _map_relation(pool_dir: Path, next_dir: Path, scratch: Path) -> tuple[str, np.ndarray]:
+    """Index the map by (child, parent) without holding the map in memory."""
     name = _map_name(pool_dir, next_dir)
     found = find_npy(pool_dir / name)
     if found is None:
         raise PropagationError(f"{pool_dir}: missing merge provenance {name} (or its .zst form)")
-    pairs = np.asarray(load_npy(found, mmap=True))
-    if pairs.ndim != 2 or pairs.shape[1] != 2 or pairs.dtype.kind not in "iu":
+    shape, dtype = read_npy_header(found)
+    if len(shape) != 2 or shape[1] != 2 or dtype.kind not in "iu":
         raise PropagationError(f"{found}: {name} must be an integer array with shape (N, 2)")
-    parents = pairs[:, 0].astype(np.int64, copy=False)
-    children = pairs[:, 1].astype(np.int64, copy=False)
-    if np.any(parents < 0) or np.any(children < 0):
-        raise PropagationError(f"{found}: {name} contains negative pose indices")
-    order = np.argsort(children, kind="stable")
-    sorted_children = children[order]
-    positions = np.searchsorted(sorted_children, ids)
-    valid = positions < len(sorted_children)
-    valid[valid] &= sorted_children[positions[valid]] == ids[valid]
-    if not np.all(valid):
-        missing = int(ids[np.flatnonzero(~valid)[0]])
-        raise PropagationError(f"{pool_dir}: {name} has no parent mapping for pose {missing}")
-    starts = np.searchsorted(sorted_children, ids, side="left")
-    stops = np.searchsorted(sorted_children, ids, side="right")
-    counts = stops - starts
-    total = int(counts.sum())
-    offsets = np.repeat(starts, counts)
-    within = np.arange(total, dtype=np.int64) - np.repeat(
-        np.cumsum(counts) - counts, counts
-    )
-    rows = order[offsets + within]
-    return np.repeat(representative_ids, counts), parents[rows]
+
+    def child_first() -> Iterator[np.ndarray]:
+        for rows in iter_npy_chunks(found, rows=PAIR_CHUNK_ROWS):
+            pairs = np.ascontiguousarray(rows[:, ::-1], dtype=np.int64)
+            if np.any(pairs < 0):
+                raise PropagationError(f"{found}: {name} contains negative pose indices")
+            yield pairs
+
+    return name, sorted_unique_pairs(child_first(), scratch)
+
+
+def _select(
+    chunks: Iterator[tuple[np.ndarray, np.ndarray]], selector: np.ndarray, label: str
+) -> Iterator[tuple[np.ndarray, np.ndarray]]:
+    for representatives, ids in chunks:
+        invalid = (ids < 0) | (ids >= len(selector))
+        if np.any(invalid):
+            bad = int(ids[np.argmax(invalid)])
+            raise PropagationError(f"{label} has no row for pose {bad}")
+        mapped = selector[ids].astype(np.int64, copy=False)
+        _discard_mapped_pages(selector)
+        yield representatives, mapped
+
+
+def _expand(
+    chunks: Iterator[tuple[np.ndarray, np.ndarray]], pairs: np.ndarray, label: str
+) -> Iterator[tuple[np.ndarray, np.ndarray]]:
+    children = pairs[:, 0]
+    for representatives, ids in chunks:
+        starts = children.searchsorted(ids, side="left")
+        stops = children.searchsorted(ids, side="right")
+        counts = stops - starts
+        if np.any(counts == 0):
+            missing = int(ids[np.argmin(counts)])
+            raise PropagationError(f"{label} has no parent mapping for pose {missing}")
+        if np.all(counts == 1):
+            parents = pairs[starts, 1]
+            _discard_mapped_pages(pairs)
+            yield representatives, parents
+            continue
+        ends = counts.cumsum()
+        for start in range(0, int(ends[-1]), PAIR_CHUNK_ROWS):
+            expanded = np.arange(start, min(start + PAIR_CHUNK_ROWS, ends[-1]))
+            positions = ends.searchsorted(expanded, side="right")
+            rows = stops[positions] + expanded - ends[positions]
+            parents = pairs[rows, 1]
+            _discard_mapped_pages(pairs)
+            yield representatives[positions], parents
+
+
+def _representative_chunks(nposes: int) -> Iterator[tuple[np.ndarray, np.ndarray]]:
+    for start in range(0, nposes, PAIR_CHUNK_ROWS):
+        ids = np.arange(start, min(start + PAIR_CHUNK_ROWS, nposes), dtype=np.int64)
+        yield ids, ids
 
 
 def _remove_alternates(path: Path) -> None:
@@ -164,54 +229,56 @@ def propagate(pool_dirs: list[str | Path], source_fragment: int) -> Path:
         nposes = PoseReader.get_nposes(dirs[0])
     except Exception as exc:
         raise PropagationError(f"{dirs[0]}: cannot determine representative pose count") from exc
-    representative_ids = np.arange(nposes, dtype=np.int64)
-    ids = representative_ids.copy()
-    has_map = False
-    for index, pool_dir in enumerate(dirs[:-1]):
-        dense = find_npy(pool_dir / PROVENANCE)
-        maps = [find_npy(pool_dir / f"map-{n}.npy") for n in (1, 2)]
-        maps = [path for path in maps if path is not None]
-        if dense is not None and maps:
-            raise PropagationError(f"{pool_dir}: contains both filter and merge provenance")
-        if dense is not None:
-            selector = _integer_vector(pool_dir / PROVENANCE, label="filter provenance")
-            if np.any(selector < 0):
-                raise PropagationError(f"{pool_dir}: filter provenance contains negative indices")
-            if np.any(ids < 0) or np.any(ids >= len(selector)):
-                bad = int(ids[np.flatnonzero((ids < 0) | (ids >= len(selector)))[0]])
-                raise PropagationError(f"{pool_dir}: filter provenance has no row for pose {bad}")
-            ids = selector[ids]
-        elif maps:
-            has_map = True
-            representative_ids, ids = _map_relation(
-                pool_dir, dirs[index + 1], representative_ids, ids
-            )
-        else:
-            raise PropagationError(
-                f"{pool_dir}: expected filter provenance.npy or merge map-*.npy"
-            )
+    with ExitStack() as stack:
+        chunks = _representative_chunks(nposes)
+        scratch = None
+        for index, pool_dir in enumerate(dirs[:-1]):
+            dense = find_npy(pool_dir / PROVENANCE)
+            has_maps = any(find_npy(pool_dir / f"map-{n}.npy") for n in (1, 2))
+            if dense is not None and has_maps:
+                raise PropagationError(f"{pool_dir}: contains both filter and merge provenance")
+            if dense is not None:
+                selector = _integer_vector(
+                    stack, pool_dir / PROVENANCE, label="filter provenance"
+                )
+                chunks = _select(chunks, selector, f"{pool_dir}: filter provenance")
+            elif has_maps:
+                if scratch is None:
+                    scratch = Path(
+                        stack.enter_context(tempfile.TemporaryDirectory(prefix="alaric-provenance-"))
+                    )
+                name, pairs = _map_relation(pool_dir, dirs[index + 1], scratch / f"map-{index}")
+                chunks = _expand(chunks, pairs, f"{pool_dir}: {name}")
+            else:
+                raise PropagationError(
+                    f"{pool_dir}: expected filter provenance.npy or merge map-*.npy"
+                )
 
-    grow = _integer_vector(dirs[-1] / PROVENANCE, label="grow provenance")
-    if np.any(grow < 0):
-        raise PropagationError(f"{dirs[-1]}: grow provenance contains negative indices")
-    if np.any(ids < 0) or np.any(ids >= len(grow)):
-        bad = int(ids[np.flatnonzero((ids < 0) | (ids >= len(grow)))[0]])
-        raise PropagationError(f"{dirs[-1]}: grow provenance has no row for pose {bad}")
-    output = grow[ids]
+        grow = _integer_vector(stack, dirs[-1] / PROVENANCE, label="grow provenance")
+        chunks = _select(chunks, grow, f"{dirs[-1]}: grow provenance")
+        if scratch is not None:
+            logical_output = dirs[0] / prop_map_name(source_fragment)
+            alternate = dirs[0] / prop_provenance_name(source_fragment)
+            # The output must be sorted by (grow source, representative).
+            output = sorted_unique_pairs(
+                (np.column_stack((ids, reps)) for reps, ids in chunks), scratch / "output"
+            )
+            with NpyWriter(logical_output, dtype=np.uint64, shape=output.shape) as writer:
+                for start in range(0, len(output), PAIR_CHUNK_ROWS):
+                    writer.write(output[start : start + PAIR_CHUNK_ROWS].view(np.uint64))
+                    _discard_mapped_pages(output)
+            written = writer.path
+        else:
+            logical_output = dirs[0] / prop_provenance_name(source_fragment)
+            alternate = dirs[0] / prop_map_name(source_fragment)
+            with NpyWriter(logical_output, dtype=np.uint32, shape=(nposes,)) as writer:
+                for _, ids in chunks:
+                    writer.write(ids)
+            written = writer.path
+
     # Only this fragment's two forms are alternates of each other: another
     # fragment's file describes another route through the same pool and must survive.
-    if has_map:
-        # The map orientation is (parent, this), so preserve it after replacing
-        # the terminal grow-pool pose with its grow-source provenance.
-        pair = np.column_stack((output, representative_ids)).astype(np.uint64, copy=False)
-        pair = np.unique(pair, axis=0)  # multiple routes can reach one identical edge
-        logical_output = dirs[0] / prop_map_name(source_fragment)
-        written = save_npy(logical_output, pair, compress=True)
-        _remove_alternates(dirs[0] / prop_provenance_name(source_fragment))
-    else:
-        logical_output = dirs[0] / prop_provenance_name(source_fragment)
-        written = save_npy(logical_output, output.astype(np.uint32, copy=False), compress=True)
-        _remove_alternates(dirs[0] / prop_map_name(source_fragment))
+    _remove_alternates(alternate)
     logical_output.unlink(missing_ok=True)
     for name in LEGACY_PROP_NAMES:
         _remove_alternates(dirs[0] / name)

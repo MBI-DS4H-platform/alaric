@@ -11,6 +11,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
 from alaric.middle import propagate_provenance as module  # noqa: E402
+from alaric.middle import _provenance_sort  # noqa: E402
 from alaric.middle.propagate_provenance import (  # noqa: E402
     PropagationError,
     _lineages,
@@ -88,6 +89,54 @@ def test_writing_one_route_keeps_another_fragments_file(tmp_path: Path) -> None:
     assert load_npy(first).tolist() == [4, 5]
     assert load_npy(second).tolist() == [7, 8]
     assert not (tmp_path / "representative" / "prop-provenance.npy").exists()
+
+
+def test_merge_propagates_across_batches_and_deduplicates_output(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(module, "PAIR_CHUNK_ROWS", 2)
+    monkeypatch.setattr(_provenance_sort, "PAIR_CHUNK_ROWS", 2)
+    merge, other_merge, grow = (tmp_path / name for name in ("merge", "other-merge", "grow"))
+    _poses(merge, 3)
+    other_merge.mkdir()
+    grow.mkdir()
+    for pool, parent in ((merge, other_merge), (other_merge, grow)):
+        (pool / "identity-filter.json").write_text(json.dumps({"pose_dir_1": parent.name}))
+
+    save_npy(
+        merge / "map-1.npy",
+        np.array([[3, 0], [1, 2], [4, 0], [2, 1], [1, 0], [3, 0]], dtype=np.uint64),
+    )
+    # Legacy Fortran-order maps exercise the non-contiguous input reader.
+    np.save(
+        other_merge / "map-1.npy",
+        np.asfortranarray([[2, 3], [0, 4], [4, 1], [3, 2], [1, 3], [0, 1]], dtype=np.int32),
+    )
+    save_npy(grow / "provenance.npy", np.array([9, 6, 8, 8, 9], dtype=np.uint32))
+
+    output = propagate([merge, other_merge, grow], 4)
+    result = load_npy(output)
+    assert result.dtype == np.uint64
+    assert result.tolist() == [[6, 0], [8, 0], [8, 1], [9, 0], [9, 2]]
+
+
+def test_late_missing_row_preserves_previous_output(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(module, "PAIR_CHUNK_ROWS", 2)
+    representative = tmp_path / "representative"
+    grow = tmp_path / "grow"
+    _poses(representative, 3)
+    grow.mkdir()
+    save_npy(representative / "provenance.npy", np.array([0, 1, 4], dtype=np.uint32))
+    save_npy(grow / "provenance.npy", np.array([7, 8, 9], dtype=np.uint32))
+    previous = save_npy(representative / "prop-frag4-provenance.npy", np.array([1, 2, 3]))
+
+    with pytest.raises(PropagationError, match="grow provenance has no row for pose 4"):
+        propagate([representative, grow], 4)
+
+    assert load_npy(previous).tolist() == [1, 2, 3]
+    assert not list(representative.glob("*.tmp"))
 
 
 def _reconnect_graph() -> dict:
